@@ -87,5 +87,6 @@ When you press **PUBLISH RESULT** in Match Control, the website renders a Match 
 2. Redeploy. On Railway open the service, go to Settings -> Networking and generate a public domain. The bot listens on the `PORT` Railway provides.
 3. In Match Control (website) fill **Bot URL** (the Railway domain, https) and **Publish key** (same as `RESULT_API_KEY`), then tick *Post to Discord on publish*.
 4. The bot needs View Channel, Send Messages, Embed Links and Attach Files in the results channel.
+5. **POST BOTH (scoreboard + war stats):** the **POST BOTH** button in Match Control sends the scoreboard ("New match result") and a second **📊 War Stats** message with the War Stats image. By default both go to `RESULT_CHANNEL_ID`; set `WAR_STATS_CHANNEL_ID` in `.env` to send the War Stats message to a different channel (the bot needs the same permissions there). After a correction, UPDATE OVERLAY edits both messages.
 
 Pressing UPDATE OVERLAY after a correction edits the same Discord message instead of posting a new one. The bot never pings: mentions in team names are neutralised.

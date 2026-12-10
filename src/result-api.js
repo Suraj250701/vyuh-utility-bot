@@ -4,6 +4,9 @@
 // Env:
 //   RESULT_API_KEY          required  shared secret typed once into Match Control
 //   RESULT_CHANNEL_ID       required  channel where results are posted
+//   WAR_STATS_CHANNEL_ID    optional  channel for the "War Stats" post when the website sends
+//                                     scoreboard + war stats together (POST BOTH button).
+//                                     Blank = same channel as RESULT_CHANNEL_ID.
 //   RESULT_ALLOWED_ORIGINS  optional  comma list of website origins allowed by CORS
 //                                     (e.g. https://your-scorecard.netlify.app). Default: *
 //   PORT                    optional  HTTP port (Railway sets this automatically)
@@ -12,7 +15,7 @@ const http = require("node:http");
 const crypto = require("node:crypto");
 const { AttachmentBuilder, EmbedBuilder } = require("discord.js");
 
-const MAX_BODY = 12 * 1024 * 1024; // 12 MB (PNG as base64)
+const MAX_BODY = 24 * 1024 * 1024; // 24 MB (two PNGs as base64 when posting scoreboard + war stats)
 const RATE_LIMIT = { windowMs: 60_000, max: 30 };
 const hits = [];
 
@@ -81,6 +84,40 @@ function buildMessage(result) {
   return embed;
 }
 
+// "War Stats" embed: the image already shows stars / destruction / time, so the text only introduces it.
+function buildWarStatsEmbed(result) {
+  const A = cleanTeam(result.A);
+  const B = cleanTeam(result.B);
+  const round = roundLabel(result.round);
+  const embed = new EmbedBuilder()
+    .setColor(hex(result.accent))
+    .setTitle("📊 War Stats")
+    .setDescription(`Here's the full breakdown of ${mdEscape(A.name)} vs ${mdEscape(B.name)}${round ? ` in ${mdEscape(round)}` : ""}.`)
+    .setTimestamp(new Date());
+  const org = clip(result.organizer, 80).trim();
+  if (org) embed.setFooter({ text: org });
+  return embed;
+}
+
+const idOf = (v) => (typeof v === "string" && /^\d{5,25}$/.test(v) ? v : null);
+
+// Edit an already-posted message (corrections) or send a new one.
+async function postOrEdit(channel, payload, messageId) {
+  if (messageId) {
+    try {
+      const msg = await channel.messages.fetch(messageId);
+      if (msg.author.id === channel.client.user.id) {
+        await msg.edit({ ...payload, attachments: [] });
+        return { msg, edited: true };
+      }
+    } catch (err) {
+      // Message deleted or not found: fall through and post a fresh one.
+      if (err && err.code !== 10008) console.warn("[result-api] edit failed, posting new message:", err.message);
+    }
+  }
+  return { msg: await channel.send(payload), edited: false };
+}
+
 function pngFromDataUrl(dataUrl) {
   if (typeof dataUrl !== "string") return null;
   const m = dataUrl.match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/);
@@ -101,6 +138,8 @@ function safeEqual(a, b) {
 function start(client) {
   const KEY = process.env.RESULT_API_KEY;
   const CHANNEL_ID = process.env.RESULT_CHANNEL_ID;
+  // Optional: separate channel for War Stats. Blank = same channel as the scoreboard.
+  const WAR_CHANNEL_ID = (process.env.WAR_STATS_CHANNEL_ID || "").trim() || CHANNEL_ID;
   const PORT = Number(process.env.PORT || process.env.RESULT_API_PORT || 3000);
   const ORIGINS = (process.env.RESULT_ALLOWED_ORIGINS || "*")
     .split(",")
@@ -149,7 +188,13 @@ function start(client) {
 
       if (url.pathname === "/api/ping") {
         const ch = await client.channels.fetch(CHANNEL_ID).catch(() => null);
-        return send(res, 200, { ok: true, channel: ch ? ch.name || ch.id : null, botReady: client.isReady() }, cors);
+        const wch = WAR_CHANNEL_ID === CHANNEL_ID ? ch : await client.channels.fetch(WAR_CHANNEL_ID).catch(() => null);
+        return send(res, 200, {
+          ok: true,
+          channel: ch ? ch.name || ch.id : null,
+          warChannel: wch ? wch.name || wch.id : null,
+          botReady: client.isReady()
+        }, cors);
       }
       if (req.method !== "POST") return send(res, 405, { ok: false, error: "POST only" }, cors);
 
@@ -173,6 +218,14 @@ function start(client) {
       const channel = await client.channels.fetch(CHANNEL_ID).catch(() => null);
       if (!channel || !channel.isTextBased()) return send(res, 500, { ok: false, error: "RESULT_CHANNEL_ID is not a text channel the bot can see" }, cors);
 
+      // War Stats image present -> "post both" mode (scoreboard message + War Stats message).
+      const warPng = pngFromDataUrl(body.warImage);
+      let warChannel = channel;
+      if (warPng && WAR_CHANNEL_ID !== CHANNEL_ID) {
+        warChannel = await client.channels.fetch(WAR_CHANNEL_ID).catch(() => null);
+        if (!warChannel || !warChannel.isTextBased()) return send(res, 500, { ok: false, error: "WAR_STATS_CHANNEL_ID is not a text channel the bot can see" }, cors);
+      }
+
       const embed = buildMessage(result);
       const png = pngFromDataUrl(body.image);
       const files = [];
@@ -182,23 +235,27 @@ function start(client) {
       }
       const payload = { embeds: [embed], files, allowedMentions: { parse: [] } };
 
-      // Correction of an already-posted result -> edit the same message.
-      const messageId = typeof body.messageId === "string" && /^\d{5,25}$/.test(body.messageId) ? body.messageId : null;
-      if (messageId) {
+      // 1) scoreboard / "New match result" (edits the old message on a correction)
+      const main = await postOrEdit(channel, payload, idOf(body.messageId));
+      const out = { ok: true, edited: main.edited, messageId: main.msg.id, channelId: channel.id, url: main.msg.url };
+
+      // 2) War Stats message (own message, same or different channel)
+      if (warPng) {
         try {
-          const msg = await channel.messages.fetch(messageId);
-          if (msg.author.id === client.user.id) {
-            await msg.edit({ ...payload, attachments: [] });
-            return send(res, 200, { ok: true, edited: true, messageId: msg.id, channelId: channel.id, url: msg.url }, cors);
-          }
+          const warEmbed = buildWarStatsEmbed(result).setImage("attachment://war-stats.png");
+          const warPayload = {
+            embeds: [warEmbed],
+            files: [new AttachmentBuilder(warPng, { name: "war-stats.png" })],
+            allowedMentions: { parse: [] }
+          };
+          const war = await postOrEdit(warChannel, warPayload, idOf(body.warMessageId));
+          out.war = { edited: war.edited, messageId: war.msg.id, channelId: warChannel.id, url: war.msg.url };
         } catch (err) {
-          // Message deleted or not found: fall through and post a fresh one.
-          if (err && err.code !== 10008) console.warn("[result-api] edit failed, posting new message:", err.message);
+          console.error("[result-api] war stats post failed:", err);
+          out.warError = err.message || "War Stats post failed";
         }
       }
-
-      const msg = await channel.send(payload);
-      return send(res, 200, { ok: true, edited: false, messageId: msg.id, channelId: channel.id, url: msg.url }, cors);
+      return send(res, 200, out, cors);
     } catch (err) {
       console.error("[result-api] error:", err);
       return send(res, 500, { ok: false, error: err.message || "Server error" }, cors);
@@ -210,4 +267,4 @@ function start(client) {
   return server;
 }
 
-module.exports = { start, buildMessage };
+module.exports = { start, buildMessage, buildWarStatsEmbed };
